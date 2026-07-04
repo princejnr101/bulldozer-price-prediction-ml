@@ -167,7 +167,7 @@ def health():
 @app.post("/predict", response_model=PredictResponse)
 def predict(req: PredictRequest):
     if model is None:
-        raise HTTPException(status_code=500, detail=LOAD_ERROR or "Model not loaded")
+        raise HTTPException(status_code=500, detail=load_error or "Model not loaded")
 
     df = pd.DataFrame([{**{"saledate": req.saledate}, **req.features}])
     df = add_dateparts(df, "saledate", drop=True)
