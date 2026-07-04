@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 import os
 import re
 import numpy as np
@@ -15,6 +16,8 @@ from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel, Field
 
 from src.preprocess import add_dateparts
+
+logger = logging.getLogger("bulldozer.app")
 
 MODEL_PATH = Path("models/model.joblib")
 MODEL_PATH.parent.mkdir(parents=True, exist_ok=True)
@@ -35,9 +38,12 @@ def _looks_like_html(path: Path) -> bool:
     try:
         with path.open("rb") as f:
             head = f.read(256).lstrip()
-        return head.startswith(b"<!DOCTYPE") or head.startswith(b"<html") or head.startswith(b"<")
-    except Exception:
+    except OSError as e:
+        # We genuinely cannot read the file, so we cannot confirm it is HTML.
+        # Log instead of silently swallowing so the cause is discoverable.
+        logger.warning("Could not read %s to check for HTML content: %s", path, e)
         return False
+    return head.startswith(b"<!DOCTYPE") or head.startswith(b"<html") or head.startswith(b"<")
 
 
 def _download_stream(opener, url: str, dest: Path) -> None:
@@ -142,8 +148,10 @@ try:
     model = joblib.load(MODEL_PATH)
     print("[startup] Model loaded successfully.")
 except Exception as e:
-    # Make error useful (type + message)
+    # Make error useful (type + message) and keep the traceback in the logs
+    # instead of discarding it, so startup failures are diagnosable.
     load_error = f"{type(e).__name__}: {e}"
+    logger.exception("[startup] Model load failed")
     print("[startup] Model load failed:", load_error)
     model = None
 
@@ -167,7 +175,7 @@ def health():
 @app.post("/predict", response_model=PredictResponse)
 def predict(req: PredictRequest):
     if model is None:
-        raise HTTPException(status_code=500, detail=LOAD_ERROR or "Model not loaded")
+        raise HTTPException(status_code=503, detail=load_error or "Model not loaded")
 
     df = pd.DataFrame([{**{"saledate": req.saledate}, **req.features}])
     df = add_dateparts(df, "saledate", drop=True)
@@ -207,11 +215,21 @@ def predict(req: PredictRequest):
                 if c not in df.columns:
                     df[c] = np.nan
 
-            # Retry once
-            return {"prediction": _try_predict(df)}
+            # Retry once. Propagate a useful message if the retry also fails
+            # instead of letting a bare exception surface as an opaque 500.
+            try:
+                return {"prediction": _try_predict(df)}
+            except Exception as retry_err:
+                raise HTTPException(
+                    status_code=400,
+                    detail=(
+                        f"Prediction failed after adding missing columns "
+                        f"{missing_cols}: {type(retry_err).__name__}: {retry_err}"
+                    ),
+                )
 
         # Otherwise: return real error
-        raise HTTPException(status_code=500, detail=f"ValueError: {msg}")
+        raise HTTPException(status_code=400, detail=f"ValueError: {msg}")
 
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"{type(e).__name__}: {e}")
