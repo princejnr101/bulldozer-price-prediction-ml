@@ -3,6 +3,10 @@
 data/
 *.zip
 
+# Secrets / env
+.env
+.env.*
+
 # Python
 __pycache__/
 *.pyc
