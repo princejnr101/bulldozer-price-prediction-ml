@@ -1,30 +1,58 @@
 from __future__ import annotations
 
+import hashlib
+import logging
 import os
 import re
-import numpy as np
-
 import urllib.request
 import http.cookiejar
 from pathlib import Path
 from typing import Any, Dict
 
 import joblib
+import numpy as np
 import pandas as pd
 from fastapi import FastAPI, HTTPException
-from pydantic import BaseModel, Field
+from fastapi.middleware.cors import CORSMiddleware
+from pydantic import BaseModel, Field, field_validator
 
 from src.preprocess import add_dateparts
+
+logger = logging.getLogger(__name__)
 
 MODEL_PATH = Path("models/model.joblib")
 MODEL_PATH.parent.mkdir(parents=True, exist_ok=True)
 
-app = FastAPI(title="Bulldozer SalePrice Predictor", version="1.3.0")
+MAX_FEATURES = 200
+
+app = FastAPI(
+    title="Bulldozer SalePrice Predictor",
+    version="1.4.0",
+    docs_url=None,
+    redoc_url=None,
+)
+
+allowed_origins = os.getenv("CORS_ORIGINS", "").split(",")
+allowed_origins = [o.strip() for o in allowed_origins if o.strip()]
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=allowed_origins,
+    allow_credentials=False,
+    allow_methods=["GET", "POST"],
+    allow_headers=["Content-Type"],
+)
 
 
 class PredictRequest(BaseModel):
     saledate: str = Field(..., description="ISO date string, e.g. 2012-11-19")
     features: Dict[str, Any] = Field(default_factory=dict, description="Other feature columns")
+
+    @field_validator("features")
+    @classmethod
+    def limit_features(cls, v: Dict[str, Any]) -> Dict[str, Any]:
+        if len(v) > MAX_FEATURES:
+            raise ValueError(f"Too many features (max {MAX_FEATURES})")
+        return v
 
 
 class PredictResponse(BaseModel):
@@ -106,6 +134,14 @@ def download_from_google_drive(shared_or_uc_url: str, dest: Path) -> None:
     _download_stream(opener, url2, dest)
 
 
+def _sha256(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        for chunk in iter(lambda: f.read(1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
 def ensure_model_file() -> None:
     if MODEL_PATH.exists():
         return
@@ -114,24 +150,28 @@ def ensure_model_file() -> None:
     if not url:
         raise RuntimeError("MODEL_URL env var is not set and models/model.joblib is missing.")
 
-    print(f"[startup] Downloading model from MODEL_URL -> {MODEL_PATH} ...")
+    logger.info("Downloading model from MODEL_URL -> %s ...", MODEL_PATH)
 
-    # Google Drive-safe handling
     if "drive.google.com" in url:
         download_from_google_drive(url, MODEL_PATH)
     else:
-        # generic direct download
         urllib.request.urlretrieve(url, MODEL_PATH)
 
-    # Validate download
     size_mb = MODEL_PATH.stat().st_size / (1024 * 1024)
-    print(f"[startup] Model downloaded. Size: {size_mb:.2f} MB")
+    logger.info("Model downloaded. Size: %.2f MB", size_mb)
 
     if size_mb < 5:
-        raise RuntimeError(f"Downloaded file is suspiciously small ({size_mb:.2f} MB). Bad link/HTML page likely.")
+        raise RuntimeError("Downloaded file is suspiciously small. Bad link/HTML page likely.")
 
     if _looks_like_html(MODEL_PATH):
-        raise RuntimeError("Downloaded file looks like HTML (Google Drive confirmation page). Not a joblib model.")
+        raise RuntimeError("Downloaded file looks like HTML. Not a joblib model.")
+
+    expected_hash = os.getenv("MODEL_SHA256")
+    if expected_hash:
+        actual_hash = _sha256(MODEL_PATH)
+        if actual_hash != expected_hash.lower():
+            MODEL_PATH.unlink(missing_ok=True)
+            raise RuntimeError("Model file SHA-256 mismatch — possible tampering.")
 
 
 model = None
@@ -140,11 +180,10 @@ load_error = None
 try:
     ensure_model_file()
     model = joblib.load(MODEL_PATH)
-    print("[startup] Model loaded successfully.")
+    logger.info("Model loaded successfully.")
 except Exception as e:
-    # Make error useful (type + message)
     load_error = f"{type(e).__name__}: {e}"
-    print("[startup] Model load failed:", load_error)
+    logger.error("Model load failed: %s", load_error)
     model = None
 
 
@@ -158,16 +197,13 @@ def health():
     return {
         "status": "ok",
         "model_loaded": model is not None,
-        "model_path_exists": MODEL_PATH.exists(),
-        "model_size_bytes": MODEL_PATH.stat().st_size if MODEL_PATH.exists() else None,
-        "load_error": load_error,
     }
 
 
 @app.post("/predict", response_model=PredictResponse)
 def predict(req: PredictRequest):
     if model is None:
-        raise HTTPException(status_code=500, detail=LOAD_ERROR or "Model not loaded")
+        raise HTTPException(status_code=503, detail="Model not loaded")
 
     df = pd.DataFrame([{**{"saledate": req.saledate}, **req.features}])
     df = add_dateparts(df, "saledate", drop=True)
@@ -210,9 +246,9 @@ def predict(req: PredictRequest):
             # Retry once
             return {"prediction": _try_predict(df)}
 
-        # Otherwise: return real error
-        raise HTTPException(status_code=500, detail=f"ValueError: {msg}")
+        raise HTTPException(status_code=500, detail="Prediction failed")
 
     except Exception as e:
-        raise HTTPException(status_code=500, detail=f"{type(e).__name__}: {e}")
+        logger.exception("Unexpected prediction error")
+        raise HTTPException(status_code=500, detail="Prediction failed")
 
