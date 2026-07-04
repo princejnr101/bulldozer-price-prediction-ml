@@ -4,35 +4,19 @@ import json
 from pathlib import Path
 
 import joblib
-import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
-from sklearn.compose import ColumnTransformer
-from sklearn.ensemble import RandomForestRegressor
-from sklearn.impute import SimpleImputer
-from sklearn.metrics import mean_absolute_error, mean_squared_error, mean_squared_log_error, r2_score, make_scorer
 from sklearn.model_selection import RandomizedSearchCV
-from sklearn.pipeline import Pipeline
-from sklearn.preprocessing import OrdinalEncoder
 
+from src.evaluation import evaluate, make_rmsle_scorer
 from src.file_utils import find_kaggle_csv
-from src.preprocess import add_dateparts
+from src.pipeline import build_model_pipeline
+from src.preprocess import add_dateparts, cast_object_to_category, drop_datetime_columns, split_feature_columns
+from src.reporting import feature_importance_report
 
 MODELS_DIR = Path("models"); MODELS_DIR.mkdir(exist_ok=True)
 REPORTS_DIR = Path("reports"); REPORTS_DIR.mkdir(exist_ok=True)
 
-def rmsle(y_true: np.ndarray, y_pred: np.ndarray) -> float:
-    y_pred = np.maximum(0, y_pred)
-    return float(np.sqrt(mean_squared_log_error(y_true, y_pred)))
-
-def evaluate(y_true: np.ndarray, y_pred: np.ndarray) -> dict:
-    y_pred_clip = np.maximum(0, y_pred)
-    return {
-        "rmse": float(np.sqrt(mean_squared_error(y_true, y_pred))),
-        "rmsle": float(np.sqrt(mean_squared_log_error(y_true, y_pred_clip))),
-        "mae": float(mean_absolute_error(y_true, y_pred)),
-        "r2": float(r2_score(y_true, y_pred)),
-    }
 
 def main():
     train_path = find_kaggle_csv("TrainAndValid")
@@ -52,52 +36,23 @@ def main():
     X_valid = valid_df.drop(columns=[target])
     y_valid = valid_df[target].values
 
-    for c in X_train.columns:
-        if X_train[c].dtype == "object":
-            X_train[c] = X_train[c].astype("category")
-    for c in X_valid.columns:
-        if X_valid[c].dtype == "object":
-            X_valid[c] = X_valid[c].astype("category")
+    X_train = cast_object_to_category(X_train)
+    X_valid = cast_object_to_category(X_valid)
 
-    dt_cols = list(X_train.select_dtypes(include=["datetime64[ns]", "datetime64"]).columns)
-    if dt_cols:
-        X_train = X_train.drop(columns=dt_cols)
-        X_valid = X_valid.drop(columns=dt_cols, errors="ignore")
+    X_train = drop_datetime_columns(X_train)
+    X_valid = drop_datetime_columns(X_valid)
 
     X_valid = X_valid.reindex(columns=X_train.columns)
 
-    cat_cols = [c for c in X_train.columns if str(X_train[c].dtype) in ("category", "object")]
-    num_cols = [c for c in X_train.columns if c not in cat_cols]
+    num_cols, cat_cols = split_feature_columns(X_train)
 
-    numeric = Pipeline([("imputer", SimpleImputer(strategy="median"))])
-    categorical = Pipeline([
-        ("imputer", SimpleImputer(strategy="most_frequent")),
-        ("encoder", OrdinalEncoder(handle_unknown="use_encoded_value", unknown_value=-1)),
-    ])
-
-    pre = ColumnTransformer(
-        transformers=[
-            ("num", numeric, num_cols),
-            ("cat", categorical, cat_cols),
-        ],
-        remainder="drop",
-        sparse_threshold=0.0,
-    )
-
-    model = RandomForestRegressor(
-        n_estimators=200,
-        random_state=42,
-        n_jobs=-1,
-        max_features="sqrt",
-    )
-
-    pipe = Pipeline([("preprocess", pre), ("model", model)])
+    pipe = build_model_pipeline(num_cols, cat_cols)
 
     pipe.fit(X_train, y_train)
     base_pred = pipe.predict(X_valid)
     baseline = evaluate(y_valid, base_pred)
 
-    scorer = make_scorer(lambda yt, yp: -rmsle(yt, yp), greater_is_better=True)
+    scorer = make_rmsle_scorer()
 
     param_dist = {
         "model__n_estimators": [200, 400, 700],
@@ -123,7 +78,7 @@ def main():
     tuned_pred = best.predict(X_valid)
     tuned = evaluate(y_valid, tuned_pred)
 
-    joblib.dump(best, MODELS_DIR/"model.joblib")
+    joblib.dump(best, MODELS_DIR / "model.joblib")
 
     out = {
         "baseline": baseline,
@@ -132,23 +87,14 @@ def main():
         "train_path_used": str(train_path),
         "split_date": "2012-01-01",
     }
-    (MODELS_DIR/"metrics.json").write_text(json.dumps(out, indent=2), encoding="utf-8")
+    (MODELS_DIR / "metrics.json").write_text(json.dumps(out, indent=2), encoding="utf-8")
 
     rf = best.named_steps["model"]
-    importances = rf.feature_importances_
     feature_names = num_cols + cat_cols
-    fi = pd.DataFrame({"feature": feature_names, "importance": importances}).sort_values("importance", ascending=False)
-    fi.to_csv(REPORTS_DIR/"feature_importance.csv", index=False)
-
-    top = fi.head(20)[::-1]
-    plt.figure(figsize=(8, 10))
-    plt.barh(top["feature"], top["importance"])
-    plt.title("Top 20 Feature Importances (RandomForest)")
-    plt.tight_layout()
-    plt.savefig(REPORTS_DIR/"feature_importance_top20.png", dpi=200)
-    plt.close()
+    feature_importance_report(rf.feature_importances_, feature_names, REPORTS_DIR)
 
     print(json.dumps(out, indent=2))
+
 
 if __name__ == "__main__":
     main()
