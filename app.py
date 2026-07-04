@@ -14,7 +14,7 @@ import pandas as pd
 from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel, Field
 
-from src.preprocess import add_dateparts
+from src.preprocess import add_dateparts, drop_datetime_columns
 
 MODEL_PATH = Path("models/model.joblib")
 MODEL_PATH.parent.mkdir(parents=True, exist_ok=True)
@@ -171,11 +171,7 @@ def predict(req: PredictRequest):
 
     df = pd.DataFrame([{**{"saledate": req.saledate}, **req.features}])
     df = add_dateparts(df, "saledate", drop=True)
-
-    # Drop any datetime columns that survived
-    dt_cols = list(df.select_dtypes(include=["datetime64[ns]", "datetime64"]).columns)
-    if dt_cols:
-        df = df.drop(columns=dt_cols)
+    df = drop_datetime_columns(df)
 
     def _try_predict(_df: pd.DataFrame) -> float:
         pred_val = float(model.predict(_df)[0])

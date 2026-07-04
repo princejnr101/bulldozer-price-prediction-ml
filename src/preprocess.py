@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from typing import List, Tuple
+
 import pandas as pd
 
 
@@ -31,3 +33,27 @@ def add_dateparts(df: pd.DataFrame, date_col: str = "saledate", drop: bool = Tru
         df = df.drop(columns=[date_col])
 
     return df
+
+
+def cast_object_to_category(df: pd.DataFrame) -> pd.DataFrame:
+    """Convert all object-dtype columns to category dtype."""
+    df = df.copy()
+    for c in df.columns:
+        if df[c].dtype == "object":
+            df[c] = df[c].astype("category")
+    return df
+
+
+def drop_datetime_columns(df: pd.DataFrame) -> pd.DataFrame:
+    """Drop any remaining datetime64 columns (prevents sklearn dtype issues)."""
+    dt_cols = list(df.select_dtypes(include=["datetime64[ns]", "datetime64"]).columns)
+    if dt_cols:
+        df = df.drop(columns=dt_cols)
+    return df
+
+
+def split_feature_columns(df: pd.DataFrame) -> Tuple[List[str], List[str]]:
+    """Return (numeric_cols, categorical_cols) lists for a DataFrame."""
+    cat_cols = [c for c in df.columns if str(df[c].dtype) in ("category", "object")]
+    num_cols = [c for c in df.columns if c not in cat_cols]
+    return num_cols, cat_cols
